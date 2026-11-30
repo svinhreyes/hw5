@@ -22,42 +22,73 @@ SearchResult Search::findShipwreck()
         return {false, Location{}};
     }
 
+    const int layerSize = 5000;
+    const int focusDistance = 8000;
+    const int strongSignal = 3;
+    const int maxExtraDistance = 20000;
+
     std::vector<int> limits(robotCount, TETHER_LENGTH);
     std::vector<int> positions(robotCount, 0);
 
     // Store debris locations for each robot.
     std::vector<std::vector<int>> debris(robotCount);
 
+    // Determine the maximum safe position of each robot.
     for (const Location &abyss : mothership.getAbysses())
     {
         if (abyss.robot >= 0 && abyss.robot < robotCount)
         {
             limits[abyss.robot] = std::min(
-                limits[abyss.robot], abyss.segment - 1);
+                limits[abyss.robot],
+                abyss.segment - 1);
         }
     }
 
+    // Get the initial positions of all robots.
     for (int robot = 0; robot < robotCount; ++robot)
     {
-        positions[robot] = mothership.getRobotPosition(robot);
+        positions[robot] =
+            mothership.getRobotPosition(robot);
     }
 
     int activeRobot = mothership.getActiveRobot();
 
-    // Count debris near a particular location.
+    // Count nearby debris using binary search.
     auto signalStrength = [&](int robot, int segment)
     {
         int strength = 0;
 
-        for (int offset = -1; offset <= 1; ++offset)
+        int lower = segment - SIGNAL_RANGE;
+        int upper = segment + SIGNAL_RANGE;
+
+        int neighbors[3] = {
+            robot,
+            (robot + robotCount - 1) % robotCount,
+            (robot + 1) % robotCount
+        };
+
+        for (int i = 0; i < 3; ++i)
         {
-            int neighbor =
-                (robot + offset + robotCount) % robotCount;
+            int neighbor = neighbors[i];
 
-            const std::vector<int> &found = debris[neighbor];
+            bool duplicate = false;
 
-            int lower = segment - SIGNAL_RANGE;
-            int upper = segment + SIGNAL_RANGE;
+            for (int j = 0; j < i; ++j)
+            {
+                if (neighbors[j] == neighbor)
+                {
+                    duplicate = true;
+                    break;
+                }
+            }
+
+            if (duplicate)
+            {
+                continue;
+            }
+
+            const std::vector<int> &found =
+                debris[neighbor];
 
             auto first = std::lower_bound(
                 found.begin(), found.end(), lower);
@@ -71,10 +102,9 @@ SearchResult Search::findShipwreck()
         return strength;
     };
 
-    // Drive one robot toward a target segment.
-    // Return true immediately if the shipwreck is found.
     SearchResult foundResult{false, Location{}};
 
+    // Explore a robot's path and respond to strong signals.
     auto explore = [&](int robot, int target) -> bool
     {
         target = std::min(target, limits[robot]);
@@ -83,6 +113,11 @@ SearchResult Search::findShipwreck()
         {
             return false;
         }
+
+        // Limit how far this exploration can be extended.
+        const int maximumTarget = std::min(
+            limits[robot],
+            target + maxExtraDistance);
 
         if (activeRobot != robot)
         {
@@ -102,6 +137,7 @@ SearchResult Search::findShipwreck()
             positions[robot] =
                 mothership.getRobotPosition(robot);
 
+            // Return immediately when the wreck is found.
             if (result.reason == DriveStopReason::ShipwreckFound)
             {
                 foundResult = {
@@ -112,15 +148,23 @@ SearchResult Search::findShipwreck()
                 return true;
             }
 
+            // Record debris and investigate strong signals.
             if (result.reason == DriveStopReason::DebrisFound)
             {
-                Location location{robot, positions[robot]};
-
-                seafloorSurvey.recordDebris(location);
-
-                // Robot positions only move forward, so debris
-                // locations are stored in sorted order.
                 debris[robot].push_back(positions[robot]);
+
+                int strength = signalStrength(
+                    robot, positions[robot]);
+
+                if (strength >= strongSignal)
+                {
+                    int extendedTarget = std::min(
+                        maximumTarget,
+                        positions[robot] + focusDistance);
+
+                    target = std::max(
+                        target, extendedTarget);
+                }
             }
 
             // Prevent an infinite loop if movement stops.
@@ -133,29 +177,38 @@ SearchResult Search::findShipwreck()
         return false;
     };
 
-    const int layerSize = 5000;
-    const int focusDistance = 8000;
+    struct Candidate
+    {
+        int robot;
+        int score;
+    };
 
-    // General exploration progresses in layers.
+    // Explore the seafloor in layers.
     for (int layerStart = 0;
          layerStart < TETHER_LENGTH;
          layerStart += layerSize)
     {
         int layerEnd = std::min(
-            TETHER_LENGTH, layerStart + layerSize);
+            TETHER_LENGTH,
+            layerStart + layerSize);
 
-        std::vector<int> order;
+        std::vector<Candidate> order;
         order.reserve(robotCount);
 
+        // Calculate each robot's score once.
         for (int robot = 0; robot < robotCount; ++robot)
         {
             if (positions[robot] < limits[robot] &&
                 positions[robot] < layerEnd)
             {
-                order.push_back(robot);
+                int score = signalStrength(
+                    robot, positions[robot]);
+
+                order.push_back({robot, score});
             }
         }
 
+        // Stop if all reachable paths have been explored.
         if (order.empty())
         {
             bool unfinished = false;
@@ -177,36 +230,28 @@ SearchResult Search::findShipwreck()
             continue;
         }
 
-        // Explore robots with stronger nearby signals first.
+        // Prioritize robots with stronger signals.
         std::sort(order.begin(), order.end(),
-            [&](int a, int b)
+            [](const Candidate &a, const Candidate &b)
             {
-                int scoreA = signalStrength(a, positions[a]);
-                int scoreB = signalStrength(b, positions[b]);
-
-                if (scoreA != scoreB)
+                if (a.score != b.score)
                 {
-                    return scoreA > scoreB;
+                    return a.score > b.score;
                 }
 
-                return a < b;
+                return a.robot < b.robot;
             });
 
-        for (int robot : order)
+        // Perform general exploration.
+        for (const Candidate &candidate : order)
         {
-            if (explore(robot, layerEnd))
+            if (explore(candidate.robot, layerEnd))
             {
                 return foundResult;
             }
         }
 
         // Identify promising paths after completing the layer.
-        struct Candidate
-        {
-            int robot;
-            int score;
-        };
-
         std::vector<Candidate> candidates;
 
         for (int robot = 0; robot < robotCount; ++robot)
@@ -216,8 +261,6 @@ SearchResult Search::findShipwreck()
                 continue;
             }
 
-            // Only follow debris that is near the current
-            // exploration frontier.
             int score = signalStrength(robot, layerEnd);
 
             if (score > 0)
@@ -237,7 +280,7 @@ SearchResult Search::findShipwreck()
                 return a.robot < b.robot;
             });
 
-        // Follow up to three promising paths farther ahead.
+        // Investigate up to three promising paths.
         const int maxCandidates = 3;
 
         int count = std::min(
@@ -248,7 +291,6 @@ SearchResult Search::findShipwreck()
         {
             int robot = candidates[i].robot;
 
-            // Avoid advancing too far on a weak signal.
             int distanceAhead = focusDistance;
 
             if (candidates[i].score == 1)
